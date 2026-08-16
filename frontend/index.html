@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>llama.cpp Token Usage Tracker</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <!-- Chart.js for smooth canvas charts -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="app-container">
+    <!-- Header -->
+    <header class="app-header">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>Token Tracker</h1>
+          <span class="brand-sub">llama.cpp Telemetry</span>
+        </div>
+      </div>
+
+      <div class="header-status">
+        <div id="connectionBadge" class="status-badge offline">
+          <span class="status-dot"></span>
+          <span id="connectionText" class="status-label">OFFLINE (Retrying :8081)</span>
+        </div>
+        <div id="modelBadge" class="model-badge" title="Detected Model">
+          <span class="badge-title">MODEL:</span>
+          <span id="modelNameText" class="badge-value">Searching...</span>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <label class="sim-toggle-label" title="Generate simulated traffic for testing when llama.cpp is stopped">
+          <input type="checkbox" id="simToggle">
+          <span class="toggle-track">
+            <span class="toggle-thumb"></span>
+          </span>
+          <span class="toggle-text">Test Simulator</span>
+        </label>
+
+        <button id="openSettingsBtn" class="btn btn-secondary" title="Server & Pricing Settings">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>
+            <circle cx="12" cy="12" r="3"/>
+          </svg>
+          Settings
+        </button>
+
+        <div class="dropdown">
+          <button id="exportBtn" class="btn btn-secondary">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            Export
+          </button>
+          <div class="dropdown-menu">
+            <a href="/api/export/csv" download="llama_token_usage.csv">Export as CSV</a>
+            <a href="/api/export/json" download="llama_token_usage.json">Export as JSON</a>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="main-content">
+      <!-- 4 Top Metric Cards -->
+      <section class="metrics-grid">
+        <!-- Card 1: Live Generation Speed -->
+        <div class="metric-card">
+          <div class="card-header">
+            <span class="card-title">GENERATION SPEED</span>
+            <span class="card-badge" id="activeSlotsBadge">0 active</span>
+          </div>
+          <div class="card-value-container">
+            <span class="card-value font-mono" id="liveSpeedVal">0.0</span>
+            <span class="card-unit">tok/s</span>
+          </div>
+          <div class="speed-bar-container">
+            <div class="speed-bar" id="liveSpeedBar" style="width: 0%;"></div>
+          </div>
+          <div class="card-footer">
+            <span>Prompt processing: <strong class="font-mono" id="promptSpeedVal">0.0</strong> tok/s</span>
+          </div>
+        </div>
+
+        <!-- Card 2: Today's Tokens -->
+        <div class="metric-card">
+          <div class="card-header">
+            <span class="card-title">TODAY'S TOKENS</span>
+            <span class="card-sub-info" id="todayRequestsCount">0 requests</span>
+          </div>
+          <div class="card-value-container">
+            <span class="card-value font-mono" id="todayTokensVal">0</span>
+            <span class="card-unit">tokens</span>
+          </div>
+          <div class="token-split-bar">
+            <div class="split-prompt" id="todayPromptBar" style="width: 50%;" title="Prompt Tokens"></div>
+            <div class="split-comp" id="todayCompBar" style="width: 50%;" title="Completion Tokens"></div>
+          </div>
+          <div class="card-footer split-footer">
+            <span>In: <strong class="font-mono" id="todayPromptVal">0</strong></span>
+            <span>Out: <strong class="font-mono" id="todayCompVal">0</strong></span>
+          </div>
+        </div>
+
+        <!-- Card 3: Session Tokens -->
+        <div class="metric-card">
+          <div class="card-header">
+            <span class="card-title">CURRENT SESSION</span>
+            <button id="resetSessionBtn" class="link-btn" title="Reset session counter">Reset</button>
+          </div>
+          <div class="card-value-container">
+            <span class="card-value font-mono" id="sessionTokensVal">0</span>
+            <span class="card-unit">tokens</span>
+          </div>
+          <div class="token-split-bar">
+            <div class="split-prompt" id="sessionPromptBar" style="width: 50%;"></div>
+            <div class="split-comp" id="sessionCompBar" style="width: 50%;"></div>
+          </div>
+          <div class="card-footer split-footer">
+            <span>In: <strong class="font-mono" id="sessionPromptVal">0</strong></span>
+            <span>Out: <strong class="font-mono" id="sessionCompVal">0</strong></span>
+          </div>
+        </div>
+
+        <!-- Card 4: Cost Savings -->
+        <div class="metric-card">
+          <div class="card-header">
+            <span class="card-title">EST. VALUE SAVED</span>
+            <span class="card-sub-info" id="comparisonModelTag">vs Claude 3.5</span>
+          </div>
+          <div class="card-value-container">
+            <span class="card-value font-mono text-emerald" id="savedCostVal">$0.00</span>
+            <span class="card-unit">saved</span>
+          </div>
+          <div class="card-footer">
+            <span>Lifetime: <strong class="font-mono" id="lifetimeTokensVal">0</strong> total tokens</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Middle Section: Slots Monitor & History Chart -->
+      <section class="dashboard-middle">
+        <!-- Slot Monitor -->
+        <div class="panel slots-panel">
+          <div class="panel-header">
+            <div class="panel-title-wrap">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="2" width="20" height="8" rx="2" ry="2"/>
+                <rect x="2" y="14" width="20" height="8" rx="2" ry="2"/>
+                <line x1="6" y1="6" x2="6.01" y2="6"/>
+                <line x1="6" y1="18" x2="6.01" y2="18"/>
+              </svg>
+              <h2>Processing Slots</h2>
+            </div>
+            <span class="panel-subtitle" id="slotsCountSubtitle">1 Slot Configured</span>
+          </div>
+          
+          <div class="slots-list" id="slotsContainer">
+            <!-- Slot card generated by JS -->
+            <div class="slot-card idle">
+              <div class="slot-top">
+                <div class="slot-id font-mono">SLOT #0</div>
+                <div class="slot-status-pill idle">IDLE</div>
+              </div>
+              <div class="slot-metrics">
+                <div class="slot-metric-item">
+                  <span class="sm-label">Prompt</span>
+                  <span class="sm-val font-mono">0 tok</span>
+                </div>
+                <div class="slot-metric-item">
+                  <span class="sm-label">Decoded</span>
+                  <span class="sm-val font-mono">0 tok</span>
+                </div>
+                <div class="slot-metric-item">
+                  <span class="sm-label">Speed</span>
+                  <span class="sm-val font-mono">0.0 tps</span>
+                </div>
+              </div>
+              <div class="context-bar-wrap">
+                <div class="context-bar-label">
+                  <span>Context window (KV cache)</span>
+                  <span class="font-mono">0% (0 / 4096)</span>
+                </div>
+                <div class="context-progress-bg">
+                  <div class="context-progress-bar" style="width: 0%;"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- History & Activity Charts -->
+        <div class="panel chart-panel">
+          <div class="panel-header chart-header">
+            <div class="panel-title-wrap">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="18" y1="20" x2="18" y2="10"/>
+                <line x1="12" y1="20" x2="12" y2="4"/>
+                <line x1="6" y1="20" x2="6" y2="14"/>
+              </svg>
+              <h2>Token Telemetry History</h2>
+            </div>
+            <div class="chart-tab-group">
+              <button class="chart-tab active" data-chart="realtime">Live Speed</button>
+              <button class="chart-tab" data-chart="hourly">Last 24 Hours</button>
+              <button class="chart-tab" data-chart="daily">Last 30 Days</button>
+            </div>
+          </div>
+          
+          <div class="chart-container">
+            <canvas id="telemetryChart"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <!-- Bottom Section: Generations Log Table -->
+      <section class="panel table-panel">
+        <div class="panel-header">
+          <div class="panel-title-wrap">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+              <polyline points="14 2 14 8 20 8"/>
+              <line x1="16" y1="13" x2="8" y2="13"/>
+              <line x1="16" y1="17" x2="8" y2="17"/>
+              <polyline points="10 9 9 9 8 9"/>
+            </svg>
+            <h2>Completed Generation Logs</h2>
+          </div>
+          <div class="table-actions">
+            <input type="text" id="logSearchInput" placeholder="Filter logs..." class="form-input search-input">
+            <button id="refreshLogsBtn" class="btn btn-icon" title="Refresh Table">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="23 4 23 10 17 10"/>
+                <polyline points="1 20 1 14 7 14"/>
+                <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="table-responsive">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Timestamp</th>
+                <th>Slot</th>
+                <th>Task ID</th>
+                <th>Prompt Tokens</th>
+                <th>Completion Tokens</th>
+                <th>Total Tokens</th>
+                <th>Duration</th>
+                <th>Speed (tok/s)</th>
+                <th>Model</th>
+              </tr>
+            </thead>
+            <tbody id="eventsTableBody">
+              <tr>
+                <td colspan="9" class="text-center text-muted py-4">No generation events recorded yet.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <!-- Settings Modal -->
+    <div id="settingsModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3>Tracker Configuration</h3>
+          <button id="closeSettingsBtn" class="close-btn">&times;</button>
+        </div>
+        <div class="modal-body">
+          <div class="form-group">
+            <label for="settingLlamaUrl">llama.cpp Server URL</label>
+            <input type="text" id="settingLlamaUrl" class="form-input" value="http://127.0.0.1:8081">
+            <span class="form-hint">The root HTTP endpoint where llama-server is running.</span>
+          </div>
+
+          <div class="form-group">
+            <label for="settingPollInterval">Poll Interval (ms)</label>
+            <select id="settingPollInterval" class="form-input">
+              <option value="500">500 ms (Fast / Low Latency)</option>
+              <option value="1000" selected>1000 ms (Recommended)</option>
+              <option value="2000">2000 ms (Low Resource)</option>
+            </select>
+          </div>
+
+          <hr class="modal-divider">
+
+          <h4>Cost Savings Comparison Model</h4>
+          <div class="form-group">
+            <label for="settingComparisonPreset">Comparison Preset</label>
+            <select id="settingComparisonPreset" class="form-input">
+              <option value="claude-3.5-sonnet">Claude 3.5 Sonnet ($3.00 in / $15.00 out per 1M)</option>
+              <option value="gpt-4o">GPT-4o ($2.50 in / $10.00 out per 1M)</option>
+              <option value="qwen-max">Qwen-Max ($2.80 in / $8.40 out per 1M)</option>
+              <option value="claude-3.5-haiku">Claude 3.5 Haiku ($0.80 in / $4.00 out per 1M)</option>
+              <option value="gpt-4o-mini">GPT-4o Mini ($0.15 in / $0.60 out per 1M)</option>
+              <option value="custom">Custom Pricing</option>
+            </select>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="settingInputCost">Input Cost ($ / 1M tokens)</label>
+              <input type="number" step="0.01" id="settingInputCost" class="form-input" value="3.00">
+            </div>
+            <div class="form-group">
+              <label for="settingOutputCost">Output Cost ($ / 1M tokens)</label>
+              <input type="number" step="0.01" id="settingOutputCost" class="form-input" value="15.00">
+            </div>
+          </div>
+
+          <hr class="modal-divider">
+
+          <div class="danger-zone">
+            <div>
+              <div class="danger-title">Clear Usage History</div>
+              <div class="form-hint">Erase all logged generation events and time-series snapshots.</div>
+            </div>
+            <button id="clearHistoryBtn" class="btn btn-danger">Clear Database</button>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button id="cancelSettingsBtn" class="btn btn-secondary">Cancel</button>
+          <button id="saveSettingsBtn" class="btn btn-primary">Save Changes</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Notification Toast -->
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

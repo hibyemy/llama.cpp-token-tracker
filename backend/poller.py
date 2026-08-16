@@ -229,7 +229,7 @@ class PollerManager:
             slot_id = slot.get("id", 0)
             id_task = slot.get("id_task")
             is_processing = slot.get("is_processing", False)
-            n_ctx = slot.get("n_ctx", 4096)
+            n_ctx = slot.get("n_ctx", 131072)
             
             # Robust next_token parsing
             next_tok = slot.get("next_token")
@@ -244,42 +244,85 @@ class PollerManager:
             has_next = nt.get("has_next_token", slot.get("has_next_token", False))
             n_remain = nt.get("n_remain", -1)
             
-            n_prompt = slot.get("n_prompt_tokens", slot.get("n_prompt_tokens_processed", 0))
-            if n_prompt == 0:
-                n_prompt = slot.get("n_prompt_tokens_processed", 0)
+            n_total_kv = slot.get("n_prompt_tokens", 0)
+            n_prompt_proc = slot.get("n_prompt_tokens_processed", 0)
             
-            t_start_gen = slot.get("t_start_generation", 0.0)
-            t_start_proc = slot.get("t_start_processing", 0.0)
+            # Retrieve or initialize slot state tracker
+            prev = self._prev_slots.get(slot_id)
+            if not prev:
+                prev = {
+                    "task_id": id_task,
+                    "prev_decoded": n_decoded,
+                    "max_decoded": n_decoded,
+                    "prompt_tokens": max(0, n_total_kv - n_decoded),
+                    "start_time": now,
+                    "tps_samples": [],
+                    "is_active": (is_processing or has_next)
+                }
+                self._prev_slots[slot_id] = prev
             
+            is_currently_active = (is_processing or has_next or (n_decoded > 0 and id_task is not None))
+            delta_decoded = 0
             slot_tps = 0.0
-            slot_prompt_tps = 0.0
             
-            # Status determination
-            state = "IDLE"
-            if is_processing or has_next:
+            # Detect new task started
+            if id_task != prev.get("task_id") and id_task is not None:
+                # Log previous task if it was active
+                if prev.get("is_active") and prev.get("task_id"):
+                    self._log_completed_task(slot_id, prev, now)
+                
+                initial_prompt = max(0, n_total_kv - n_decoded) if n_total_kv > 0 else n_prompt_proc
+                self.session_prompt_tokens += initial_prompt
+                prev["task_id"] = id_task
+                prev["prev_decoded"] = 0
+                prev["max_decoded"] = n_decoded
+                prev["prompt_tokens"] = initial_prompt
+                prev["start_time"] = now
+                prev["tps_samples"] = []
+                prev["is_active"] = True
+
+            # If actively generating tokens
+            if is_currently_active:
                 active_count += 1
-                if n_decoded > 0 and t_start_gen > 0:
-                    state = "GENERATING"
-                    elapsed_gen = max(0.001, now - t_start_gen)
-                    slot_tps = n_decoded / elapsed_gen
+                prev["is_active"] = True
+                prev_dec = prev.get("prev_decoded", 0)
+                if n_decoded > prev_dec:
+                    delta_decoded = n_decoded - prev_dec
+                    prev["max_decoded"] = max(prev.get("max_decoded", 0), n_decoded)
+                    self.session_completion_tokens += delta_decoded
+                    slot_tps = delta_decoded / max(0.001, self.poll_interval)
+                    prev.setdefault("tps_samples", []).append(slot_tps)
                     total_live_tps += slot_tps
-                elif n_prompt > 0:
-                    state = "PROCESSING_PROMPT"
-                    if t_start_proc > 0:
-                        elapsed_proc = max(0.001, (t_start_gen or now) - t_start_proc)
-                        slot_prompt_tps = n_prompt / elapsed_proc
-                        total_live_prompt_tps += slot_prompt_tps
+                elif n_decoded > 0 and len(prev.get("tps_samples", [])) > 0:
+                    slot_tps = prev["tps_samples"][-1]
+                    total_live_tps += slot_tps
+                    
+                prev["prev_decoded"] = n_decoded
+            else:
+                # Slot has transitioned to idle
+                if prev.get("is_active"):
+                    if prev.get("task_id"):
+                        self._log_completed_task(slot_id, prev, now)
+                    prev["is_active"] = False
+                    prev["prev_decoded"] = 0
             
-            ctx_percent = round(min(100.0, ((n_prompt + n_decoded) / max(1, n_ctx)) * 100), 1)
+            # State determination
+            state = "IDLE"
+            if is_currently_active:
+                state = "GENERATING" if n_decoded > 0 else "PROCESSING_PROMPT"
+            
+            total_context_used = max(n_total_kv, prev.get("prompt_tokens", 0) + n_decoded)
+            ctx_percent = round(min(100.0, (total_context_used / max(1, n_ctx)) * 100), 1)
             
             slot_info = {
                 "slot_id": slot_id,
                 "id_task": id_task,
                 "state": state,
                 "is_processing": is_processing,
+                "has_next": has_next,
                 "n_ctx": n_ctx,
-                "n_prompt": n_prompt,
-                "n_decoded": n_decoded,
+                "n_prompt": prev.get("prompt_tokens", 0),
+                "n_decoded": n_decoded if is_currently_active else prev.get("max_decoded", 0),
                 "n_remain": n_remain,
                 "context_usage_percent": ctx_percent,
                 "current_speed_tps": round(slot_tps, 2),
@@ -287,40 +330,35 @@ class PollerManager:
             }
             parsed_slots.append(slot_info)
             
-            # Detect task completion:
-            # If prev slot was processing and now it is idle or id_task changed
-            prev = self._prev_slots.get(slot_id)
-            if prev and (prev.get("is_processing") or prev.get("n_decoded", 0) > 0):
-                if not is_processing or (id_task != prev.get("id_task")):
-                    # Task finished!
-                    comp_tokens = prev.get("n_decoded", 0)
-                    prompt_toks = prev.get("n_prompt", 0)
-                    if comp_tokens > 0 or prompt_toks > 0:
-                        dur = max(0.1, prev.get("elapsed_gen", 1.0))
-                        speed = prev.get("current_speed_tps", 0.0)
-                        
-                        # Record event to SQLite
-                        record_generation_event(
-                            prompt_tokens=prompt_toks,
-                            completion_tokens=comp_tokens,
-                            duration_sec=round(dur, 2),
-                            slot_id=slot_id,
-                            task_id=prev.get("id_task", 0),
-                            completion_speed_tps=round(speed, 2),
-                            model_name=self.model_name
-                        )
-                        self.session_prompt_tokens += prompt_toks
-                        self.session_completion_tokens += comp_tokens
-            
-            # Save state for next tick
-            slot_info["elapsed_gen"] = (now - t_start_gen) if (t_start_gen and state == "GENERATING") else 1.0
-            self._prev_slots[slot_id] = slot_info
-            
         self.active_slots = parsed_slots
         self.total_slots = len(parsed_slots) or self.total_slots
         self.total_processing_tasks = active_count
         self.current_tok_per_sec = total_live_tps
         self.current_prompt_speed_tps = total_live_prompt_tps
+
+    def _log_completed_task(self, slot_id: int, tracker: Dict[str, Any], now: float):
+        task_id = tracker.get("task_id")
+        if not task_id:
+            return
+            
+        prompt_tokens = tracker.get("prompt_tokens", 0)
+        completion_tokens = tracker.get("max_decoded", 0)
+        if prompt_tokens == 0 and completion_tokens == 0:
+            return
+            
+        duration = max(0.1, now - tracker.get("start_time", now))
+        samples = tracker.get("tps_samples", [])
+        avg_speed = (sum(samples) / len(samples)) if samples else (completion_tokens / duration if completion_tokens > 0 else 0.0)
+        
+        record_generation_event(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            duration_sec=round(duration, 2),
+            slot_id=slot_id,
+            task_id=task_id if isinstance(task_id, int) else 0,
+            completion_speed_tps=round(avg_speed, 2),
+            model_name=self.model_name
+        )
 
     async def _fallback_metrics_poll(self, client: httpx.AsyncClient):
         """Fallback to Prometheus /metrics endpoint if /slots is unavailable"""

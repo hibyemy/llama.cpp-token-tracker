@@ -4,6 +4,7 @@ import os
 import msvcrt
 import threading
 from datetime import datetime, timezone
+from typing import Dict, Any, List, Set
 import httpx
 from rich.console import Console
 from rich.layout import Layout
@@ -27,7 +28,7 @@ from backend.database import (
 )
 
 class LlamaTuiTracker:
-    def __init__(self, server_url: str = "http://127.0.0.1:8081", poll_interval: float = 0.5):
+    def __init__(self, server_url: str = "http://127.0.0.1:8081", poll_interval: float = 0.4):
         self.server_url = server_url.rstrip("/")
         self.poll_interval = poll_interval
         self.console = Console()
@@ -36,34 +37,50 @@ class LlamaTuiTracker:
         self.running = True
         self.is_connected = False
         self.model_name = "Detecting..."
-        self.last_error = "Waiting for connection..."
+        self.last_error = "Connecting..."
         
-        # Telemetry
+        # Live Telemetry
         self.current_tok_per_sec = 0.0
         self.current_prompt_speed_tps = 0.0
-        self.active_slots = []
+        self.active_slots: List[Dict[str, Any]] = []
         self.total_slots = 1
         
-        # Session counters
+        # Real-time session token counters
         self.session_prompt = 0
         self.session_completion = 0
         
-        # Internal slot tracking for completions
-        self._prev_slots = {}
-        self._seen_completed_tasks = set()
-        self._slot_gen_starts = {}
+        # Tracking internal state per slot across poll ticks
+        # Map: slot_id -> {
+        #   "task_id": int/None,
+        #   "prev_decoded": int,
+        #   "max_decoded": int,
+        #   "prompt_tokens": int,
+        #   "start_time": float,
+        #   "tps_samples": list,
+        #   "is_active": bool
+        # }
+        self._slot_trackers: Dict[int, Dict[str, Any]] = {}
+        self._prev_poll_time = time.time()
+        self._seen_completed_tasks: Set[Any] = set()
         
-        # Simulation mode toggle
+        # Simulation mode
         self.simulation_mode = False
         self._sim_task_id = 100
-        self._sim_state = {"is_processing": False, "prompt": 0, "decoded": 0, "target": 0, "speed": 35.0, "t_start": 0}
+        self._sim_state = {
+            "is_processing": False,
+            "prompt": 0,
+            "decoded": 0,
+            "target": 0,
+            "speed": 35.0,
+            "t_start": 0.0
+        }
         
-        # Pricing config (per 1M tokens)
+        # Pricing config
         self.input_cost_per_m = float(get_setting("cost_input_per_m", "3.00"))
         self.output_cost_per_m = float(get_setting("cost_output_per_m", "15.00"))
         self.comparison_model = get_setting("comparison_model", "Claude 3.5 Sonnet")
         
-        # Message log for transient notifications
+        # Status line message
         self.status_msg = "Ready. Press [S] for Simulator, [R] to Reset Session, [Q] to Quit."
 
     def calculate_savings(self, prompt_tokens: int, completion_tokens: int) -> float:
@@ -76,9 +93,13 @@ class LlamaTuiTracker:
             self._step_simulation()
             return
 
+        now = time.time()
+        dt = max(0.001, now - self._prev_poll_time)
+        self._prev_poll_time = now
+
         try:
-            with httpx.Client(timeout=1.2) as client:
-                # 1. Fetch model info from /v1/models or /props
+            with httpx.Client(timeout=1.0) as client:
+                # 1. Detect Model Name
                 if self.model_name in ("Detecting...", "Unknown Model", "llama.cpp", ""):
                     try:
                         m_resp = client.get(f"{self.server_url}/v1/models")
@@ -99,12 +120,12 @@ class LlamaTuiTracker:
                         except Exception:
                             pass
                 
-                # 2. Fetch slots
+                # 2. Fetch Slots
                 s_resp = client.get(f"{self.server_url}/slots")
                 if s_resp.status_code == 200:
                     self.is_connected = True
                     self.last_error = ""
-                    self._process_slots(s_resp.json())
+                    self._process_slots(s_resp.json(), now, dt)
                 else:
                     self.is_connected = False
                     self.last_error = f"HTTP {s_resp.status_code}"
@@ -122,8 +143,7 @@ class LlamaTuiTracker:
             self.current_tok_per_sec = 0.0
             self.current_prompt_speed_tps = 0.0
 
-    def _process_slots(self, slots_data):
-        now = time.time()
+    def _process_slots(self, slots_data: List[Dict[str, Any]], now: float, dt: float):
         total_live_tps = 0.0
         total_prompt_tps = 0.0
         parsed = []
@@ -132,9 +152,9 @@ class LlamaTuiTracker:
             slot_id = slot.get("id", 0)
             id_task = slot.get("id_task")
             is_processing = slot.get("is_processing", False)
-            n_ctx = slot.get("n_ctx", 4096)
+            n_ctx = slot.get("n_ctx", 131072)
             
-            # Robust next_token parsing
+            # Robust parsing of next_token
             next_tok = slot.get("next_token")
             if isinstance(next_tok, list) and len(next_tok) > 0:
                 nt = next_tok[0] if isinstance(next_tok[0], dict) else {}
@@ -145,96 +165,140 @@ class LlamaTuiTracker:
                 
             n_decoded = nt.get("n_decoded", slot.get("n_decoded", 0))
             has_next = nt.get("has_next_token", slot.get("has_next_token", False))
-            n_remain = nt.get("n_remain", -1)
             
-            # Prompt tokens
-            n_prompt = slot.get("n_prompt_tokens", slot.get("n_prompt_tokens_processed", 0))
-            if n_prompt == 0:
-                n_prompt = slot.get("n_prompt_tokens_processed", 0)
+            # Total context tokens in KV cache
+            n_total_kv = slot.get("n_prompt_tokens", 0)
+            n_prompt_proc = slot.get("n_prompt_tokens_processed", 0)
             
-            # Timestamps
-            t_start_gen = slot.get("t_start_generation", 0.0)
-            t_start_proc = slot.get("t_start_processing", 0.0)
+            # Retrieve or initialize slot state tracker
+            if slot_id not in self._slot_trackers:
+                self._slot_trackers[slot_id] = {
+                    "task_id": id_task,
+                    "prev_decoded": n_decoded,
+                    "max_decoded": n_decoded,
+                    "prompt_tokens": max(0, n_total_kv - n_decoded),
+                    "start_time": now,
+                    "tps_samples": [],
+                    "is_active": (is_processing or has_next)
+                }
+                # If first time seeing an already idle task, mark as seen
+                if not (is_processing or has_next) and id_task is not None:
+                    self._seen_completed_tasks.add(id_task)
             
-            # Determine state
-            state = "IDLE"
+            st = self._slot_trackers[slot_id]
+            is_currently_active = (is_processing or has_next or (n_decoded > 0 and id_task is not None))
+            
+            # Delta token calculation
+            delta_decoded = 0
             slot_tps = 0.0
-            slot_prompt_tps = 0.0
             
-            if is_processing or has_next:
-                if n_decoded > 0:
-                    state = "GENERATING"
-                    if slot_id not in self._slot_gen_starts:
-                        self._slot_gen_starts[slot_id] = t_start_gen if t_start_gen > 0 else now
-                    elapsed = max(0.001, now - self._slot_gen_starts[slot_id])
-                    slot_tps = n_decoded / elapsed
+            # Check if new task started on this slot
+            if id_task != st["task_id"] and id_task is not None:
+                # Previous task finished if it was active
+                if st["is_active"] and st["task_id"] and st["task_id"] not in self._seen_completed_tasks:
+                    self._log_completed_task(slot_id, st, now)
+                
+                # Start tracking new task
+                initial_prompt = max(0, n_total_kv - n_decoded) if n_total_kv > 0 else n_prompt_proc
+                self.session_prompt += initial_prompt
+                st["task_id"] = id_task
+                st["prev_decoded"] = 0
+                st["max_decoded"] = n_decoded
+                st["prompt_tokens"] = initial_prompt
+                st["start_time"] = now
+                st["tps_samples"] = []
+                st["is_active"] = True
+                self.status_msg = f"Task #{id_task} active on Slot #{slot_id} ({initial_prompt:,} prompt tokens)"
+
+            # If actively generating tokens
+            if is_currently_active:
+                st["is_active"] = True
+                if n_decoded > st["prev_decoded"]:
+                    delta_decoded = n_decoded - st["prev_decoded"]
+                    st["max_decoded"] = max(st["max_decoded"], n_decoded)
+                    self.session_completion += delta_decoded
+                    slot_tps = delta_decoded / dt
+                    st["tps_samples"].append(slot_tps)
                     total_live_tps += slot_tps
-                elif n_prompt > 0:
-                    state = "PROMPT"
-                    if t_start_proc > 0:
-                        elapsed_p = max(0.001, (t_start_gen or now) - t_start_proc)
-                        slot_prompt_tps = n_prompt / elapsed_p
-                        total_prompt_tps += slot_prompt_tps
+                elif n_decoded > 0 and len(st["tps_samples"]) > 0:
+                    # Keep previous speed if still generating but in-between token emissions
+                    slot_tps = st["tps_samples"][-1]
+                    total_live_tps += slot_tps
+                    
+                st["prev_decoded"] = n_decoded
             else:
-                # Slot is not actively processing
-                if slot_id in self._slot_gen_starts:
-                    del self._slot_gen_starts[slot_id]
+                # Slot has transitioned to idle
+                if st["is_active"]:
+                    # Task just completed!
+                    if st["task_id"] and st["task_id"] not in self._seen_completed_tasks:
+                        self._log_completed_task(slot_id, st, now)
+                    st["is_active"] = False
+                    st["prev_decoded"] = 0
             
-            ctx_pct = min(100.0, ((n_prompt + n_decoded) / max(1, n_ctx)) * 100)
+            # State classification
+            state_label = "IDLE"
+            if is_currently_active:
+                if n_decoded > 0:
+                    state_label = "GENERATING"
+                else:
+                    state_label = "PROMPT"
+            
+            # Context calculation
+            total_context_used = max(n_total_kv, st["prompt_tokens"] + n_decoded)
+            ctx_pct = min(100.0, (total_context_used / max(1, n_ctx)) * 100)
             
             slot_info = {
                 "slot_id": slot_id,
                 "id_task": id_task,
-                "state": state,
+                "state": state_label,
                 "is_processing": is_processing,
                 "has_next": has_next,
                 "n_ctx": n_ctx,
-                "n_prompt": n_prompt,
-                "n_decoded": n_decoded,
-                "n_remain": n_remain,
+                "n_prompt": st["prompt_tokens"],
+                "n_decoded": n_decoded if is_currently_active else st["max_decoded"],
+                "context_used": total_context_used,
                 "context_usage_percent": ctx_pct,
                 "current_speed_tps": slot_tps,
-                "prompt_speed_tps": slot_prompt_tps,
-                "elapsed_gen": (now - self._slot_gen_starts.get(slot_id, now)) if state == "GENERATING" else 1.0
+                "prompt_speed_tps": 0.0
             }
             parsed.append(slot_info)
-            
-            # Task completion detection
-            prev = self._prev_slots.get(slot_id)
-            if prev:
-                prev_task = prev.get("id_task")
-                prev_proc = prev.get("is_processing") or prev.get("has_next")
-                prev_decoded = prev.get("n_decoded", 0)
-                prev_prompt = prev.get("n_prompt", 0)
-                
-                # Check if task finished or transitioned
-                if prev_proc and (not is_processing and not has_next):
-                    if prev_task and prev_task not in self._seen_completed_tasks:
-                        self._seen_completed_tasks.add(prev_task)
-                        comp_toks = max(n_decoded, prev_decoded)
-                        prompt_toks = max(n_prompt, prev_prompt)
-                        if comp_toks > 0 or prompt_toks > 0:
-                            dur = max(0.1, prev.get("elapsed_gen", 1.0))
-                            speed = prev.get("current_speed_tps", 0.0)
-                            record_generation_event(
-                                prompt_tokens=prompt_toks,
-                                completion_tokens=comp_toks,
-                                duration_sec=round(dur, 2),
-                                slot_id=slot_id,
-                                task_id=prev_task if isinstance(prev_task, int) else 0,
-                                completion_speed_tps=round(speed, 2),
-                                model_name=self.model_name
-                            )
-                            self.session_prompt += prompt_toks
-                            self.session_completion += comp_toks
-                            self.status_msg = f"Task #{prev_task} finished ({prompt_toks} in, {comp_toks} out @ {speed:.1f} tps)"
-            
-            self._prev_slots[slot_id] = slot_info
             
         self.active_slots = parsed
         self.total_slots = len(parsed) or self.total_slots
         self.current_tok_per_sec = total_live_tps
         self.current_prompt_speed_tps = total_prompt_tps
+
+    def _log_completed_task(self, slot_id: int, tracker: Dict[str, Any], now: float):
+        task_id = tracker["task_id"]
+        if not task_id or task_id in self._seen_completed_tasks:
+            return
+            
+        self._seen_completed_tasks.add(task_id)
+        prompt_tokens = tracker.get("prompt_tokens", 0)
+        completion_tokens = tracker.get("max_decoded", 0)
+        
+        # Don't log empty 0-token tasks
+        if prompt_tokens == 0 and completion_tokens == 0:
+            return
+            
+        duration = max(0.1, now - tracker.get("start_time", now))
+        samples = tracker.get("tps_samples", [])
+        if samples:
+            avg_speed = sum(samples) / len(samples)
+        else:
+            avg_speed = completion_tokens / duration if completion_tokens > 0 else 0.0
+            
+        record_generation_event(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            duration_sec=round(duration, 2),
+            slot_id=slot_id,
+            task_id=task_id if isinstance(task_id, int) else 0,
+            completion_speed_tps=round(avg_speed, 2),
+            model_name=self.model_name
+        )
+        
+        self.status_msg = f"Task #{task_id} completed: {prompt_tokens:,} in, {completion_tokens:,} out ({avg_speed:.1f} tok/s in {duration:.1f}s)"
 
     def _step_simulation(self):
         import random
@@ -253,31 +317,35 @@ class LlamaTuiTracker:
                 sim["decoded"] = 0
                 sim["t_start"] = now
                 sim["speed"] = random.uniform(32.0, 54.0)
-                self.current_prompt_speed_tps = random.uniform(250.0, 550.0)
+                self.session_prompt += sim["prompt"]
             else:
                 self.current_tok_per_sec = 0.0
                 self.current_prompt_speed_tps = 0.0
                 self.active_slots = [{
-                    "slot_id": 0, "id_task": 0, "state": "IDLE", "is_processing": False,
-                    "n_ctx": 8192, "n_prompt": 0, "n_decoded": 0, "context_usage_percent": 0.0,
-                    "current_speed_tps": 0.0
+                    "slot_id": 0, "id_task": None, "state": "IDLE", "is_processing": False,
+                    "n_ctx": 131072, "n_prompt": 0, "n_decoded": 0, "context_used": 0,
+                    "context_usage_percent": 0.0, "current_speed_tps": 0.0
                 }]
                 return
         
         # Step progress
-        sim["decoded"] += int(sim["speed"] * self.poll_interval) + random.randint(-1, 2)
-        sim["decoded"] = max(1, sim["decoded"])
+        delta = int(sim["speed"] * self.poll_interval) + random.randint(-1, 2)
+        delta = max(1, delta)
+        sim["decoded"] += delta
+        self.session_completion += delta
         self.current_tok_per_sec = sim["speed"] + random.uniform(-2.0, 2.0)
         
-        ctx_pct = min(100.0, ((sim["prompt"] + sim["decoded"]) / 8192) * 100)
+        total_ctx = sim["prompt"] + sim["decoded"]
+        ctx_pct = min(100.0, (total_ctx / 131072) * 100)
         self.active_slots = [{
             "slot_id": 0,
             "id_task": self._sim_task_id,
             "state": "GENERATING",
             "is_processing": True,
-            "n_ctx": 8192,
+            "n_ctx": 131072,
             "n_prompt": sim["prompt"],
             "n_decoded": sim["decoded"],
+            "context_used": total_ctx,
             "context_usage_percent": ctx_pct,
             "current_speed_tps": self.current_tok_per_sec
         }]
@@ -293,8 +361,7 @@ class LlamaTuiTracker:
                 completion_speed_tps=round(sim["speed"], 2),
                 model_name=self.model_name
             )
-            self.session_prompt += sim["prompt"]
-            self.session_completion += sim["decoded"]
+            self.status_msg = f"Simulated Task #{self._sim_task_id} completed ({sim['prompt']} in, {sim['decoded']} out)"
             sim["is_processing"] = False
 
     def handle_keyboard(self):
@@ -359,20 +426,20 @@ class LlamaTuiTracker:
         p1 = Panel(
             f"[bold green]{self.current_tok_per_sec:5.1f}[/bold green] tok/s\n"
             f"{speed_bar}\n"
-            f"[dim]Prompt: {self.current_prompt_speed_tps:.1f} tok/s[/dim]",
-            title="[bold]⚡ LIVE SPEED[/bold]",
+            f"[dim]Active Slots: {sum(1 for s in self.active_slots if s.get('state') != 'IDLE')}[/dim]",
+            title="[bold]LIVE SPEED[/bold]",
             box=box.ROUNDED
         )
         
-        # Card 2: Today's Tokens
-        today_total = today.get("total_tokens", 0)
-        today_prompt = today.get("prompt_tokens", 0)
-        today_comp = today.get("completion_tokens", 0)
+        # Card 2: Today's Tokens (DB + live session)
+        today_total = today.get("total_tokens", 0) + (self.session_prompt + self.session_completion)
+        today_prompt = today.get("prompt_tokens", 0) + self.session_prompt
+        today_comp = today.get("completion_tokens", 0) + self.session_completion
         p2 = Panel(
-            f"[bold white]{today_total:,}[/bold white] tok [dim]({today.get('total_requests', 0)} req)[/dim]\n"
+            f"[bold white]{today_total:,}[/bold white] tok [dim]({today.get('total_requests', 0)} logged)[/dim]\n"
             f"[cyan]In:[/cyan]  {today_prompt:,}\n"
             f"[green]Out:[/green] {today_comp:,}",
-            title="[bold]📅 TODAY'S TOKENS[/bold]",
+            title="[bold]TODAY'S TOKENS[/bold]",
             box=box.ROUNDED
         )
         
@@ -382,18 +449,20 @@ class LlamaTuiTracker:
             f"[bold white]{sess_total:,}[/bold white] tok\n"
             f"[cyan]In:[/cyan]  {self.session_prompt:,}\n"
             f"[green]Out:[/green] {self.session_completion:,}",
-            title="[bold]⏱️ CURRENT SESSION[/bold]",
+            title="[bold]CURRENT SESSION[/bold]",
             box=box.ROUNDED
         )
         
         # Card 4: Value Saved
-        lifetime_total = lifetime.get("total_tokens", 0)
-        savings = self.calculate_savings(lifetime.get("prompt_tokens", 0), lifetime.get("completion_tokens", 0))
+        lifetime_prompt = lifetime.get("prompt_tokens", 0) + self.session_prompt
+        lifetime_comp = lifetime.get("completion_tokens", 0) + self.session_completion
+        lifetime_total = lifetime_prompt + lifetime_comp
+        savings = self.calculate_savings(lifetime_prompt, lifetime_comp)
         p4 = Panel(
             f"[bold green]${savings:,.2f}[/bold green] saved\n"
             f"[dim]vs {self.comparison_model}[/dim]\n"
-            f"[dim]Lifetime: {lifetime_total:,} tok[/dim]",
-            title="[bold]💰 VALUE SAVED[/bold]",
+            f"[dim]Total: {lifetime_total:,} tok[/dim]",
+            title="[bold]VALUE SAVED[/bold]",
             box=box.ROUNDED
         )
         
@@ -411,7 +480,7 @@ class LlamaTuiTracker:
         slots_table.add_column("Context Window (KV Cache)", ratio=1)
 
         if not self.active_slots:
-            slots_table.add_row("Slot #0", "[dim]IDLE[/dim]", "-", "0", "0", "0.0", "[dim]░░░░░░░░░░░░░░░░ 0% (0 / 4096)[/dim]")
+            slots_table.add_row("Slot #0", "[dim]IDLE[/dim]", "-", "0", "0", "0.0", "[dim]░░░░░░░░░░░░░░░░ 0% (0 / 131,072)[/dim]")
         else:
             for s in self.active_slots:
                 state_text = "[dim]IDLE[/dim]"
@@ -421,8 +490,8 @@ class LlamaTuiTracker:
                     state_text = "[bold cyan]PROMPT PROC[/bold cyan]"
                 
                 pct = s.get("context_usage_percent", 0.0)
-                n_ctx = s.get("n_ctx", 4096)
-                used = s.get("n_prompt", 0) + s.get("n_decoded", 0)
+                n_ctx = s.get("n_ctx", 131072)
+                used = s.get("context_used", 0)
                 bar = self._make_progress_bar(pct, 100.0, 16)
                 
                 slots_table.add_row(
@@ -435,7 +504,7 @@ class LlamaTuiTracker:
                     f"{bar} {pct:.1f}% ({used:,}/{n_ctx:,})"
                 )
 
-        layout["middle"].update(Panel(slots_table, title="[bold]🎛️ ACTIVE PROCESSING SLOTS[/bold]", box=box.ROUNDED))
+        layout["middle"].update(Panel(slots_table, title="[bold]ACTIVE PROCESSING SLOTS[/bold]", box=box.ROUNDED))
 
         # 4. Recent Logs Table
         events = get_recent_events(limit=4)
@@ -450,7 +519,7 @@ class LlamaTuiTracker:
         logs_table.add_column("Speed (tok/s)", justify="right")
 
         if not events:
-            logs_table.add_row("-", "-", "-", "-", "-", "-", "-", "[dim]No generation logs yet[/dim]")
+            logs_table.add_row("-", "-", "-", "-", "-", "-", "-", "[dim]No generation logs yet (logs on completion)[/dim]")
         else:
             for ev in events:
                 dt_str = ev.get("timestamp", "").split("T")[-1][:8]
@@ -465,13 +534,13 @@ class LlamaTuiTracker:
                     f"[bold green]{ev.get('completion_speed_tps', 0.0):.1f}[/bold green]"
                 )
 
-        layout["logs"].update(Panel(logs_table, title="[bold]📋 RECENT GENERATION LOGS[/bold]", box=box.ROUNDED))
+        layout["logs"].update(Panel(logs_table, title="[bold]RECENT GENERATION LOGS[/bold]", box=box.ROUNDED))
 
         # 5. Footer / Status Line
         footer_text = Text()
         footer_text.append(" HOTKEYS: ", style="bold yellow")
         footer_text.append("[S] ", style="bold white")
-        footer_text.append("Toggle Simulator  ", style="dim")
+        footer_text.append("Simulator  ", style="dim")
         footer_text.append("[R] ", style="bold white")
         footer_text.append("Reset Session  ", style="dim")
         footer_text.append("[Q] ", style="bold white")

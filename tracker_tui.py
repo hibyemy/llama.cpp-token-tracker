@@ -75,10 +75,10 @@ class LlamaTuiTracker:
             "t_start": 0.0
         }
         
-        # Pricing config
-        self.input_cost_per_m = float(get_setting("cost_input_per_m", "3.00"))
-        self.output_cost_per_m = float(get_setting("cost_output_per_m", "15.00"))
-        self.comparison_model = get_setting("comparison_model", "Claude 3.5 Sonnet")
+        # Pricing config (Claude Opus 4.6 baseline: $15 input / $75 output per 1M)
+        self.input_cost_per_m = float(get_setting("cost_input_per_m", "15.00"))
+        self.output_cost_per_m = float(get_setting("cost_output_per_m", "75.00"))
+        self.comparison_model = get_setting("comparison_model", "Claude Opus 4.6")
         
         # Status line message
         self.status_msg = "Ready. Press [S] for Simulator, [R] to Reset Session, [Q] to Quit."

@@ -12,12 +12,13 @@ const MAX_REALTIME_POINTS = 40;
 
 // Pricing Configuration
 let pricingConfig = {
-  modelName: "Claude 3.5 Sonnet",
-  inputCostPerM: 3.00,
-  outputCostPerM: 15.00
+  modelName: "Claude Opus 4.6",
+  inputCostPerM: 15.00,
+  outputCostPerM: 75.00
 };
 
 const PRESETS = {
+  "claude-opus-4.6": { name: "Claude Opus 4.6", input: 15.00, output: 75.00 },
   "claude-3.5-sonnet": { name: "Claude 3.5 Sonnet", input: 3.00, output: 15.00 },
   "gpt-4o": { name: "GPT-4o", input: 2.50, output: 10.00 },
   "qwen-max": { name: "Qwen-Max", input: 2.80, output: 8.40 },
@@ -612,9 +613,9 @@ async function loadSettings() {
     if (s.cost_input_per_m) el.settingInputCost.value = parseFloat(s.cost_input_per_m).toFixed(2);
     if (s.cost_output_per_m) el.settingOutputCost.value = parseFloat(s.cost_output_per_m).toFixed(2);
     
-    pricingConfig.inputCostPerM = parseFloat(s.cost_input_per_m || 3.00);
-    pricingConfig.outputCostPerM = parseFloat(s.cost_output_per_m || 15.00);
-    pricingConfig.modelName = s.comparison_model || "Claude 3.5 Sonnet";
+    pricingConfig.inputCostPerM = parseFloat(s.cost_input_per_m || 15.00);
+    pricingConfig.outputCostPerM = parseFloat(s.cost_output_per_m || 75.00);
+    pricingConfig.modelName = s.comparison_model || "Claude Opus 4.6";
     el.comparisonModelTag.textContent = `vs ${pricingConfig.modelName}`;
   } catch (e) {
     console.error('Error loading settings', e);

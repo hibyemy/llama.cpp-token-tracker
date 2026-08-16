@@ -11,7 +11,7 @@ The application connects directly to the native monitoring endpoints of `llama-s
 - **Real-Time Telemetry**: Instantaneous generation speed (tokens/second), prompt processing throughput, and active slot decoding counters.
 - **Slot and KV Cache Inspector**: Monitors slot status (`IDLE`, `PROCESSING_PROMPT`, `GENERATING`), decoded tokens, and context window fill percentage in real time.
 - **Persistent Analytics**: Stores prompt tokens (input) and completion tokens (output) in a local SQLite database across sessions and restarts.
-- **Cost Comparison**: Calculates estimated cost savings relative to commercial API providers (such as Claude 3.5 Sonnet, GPT-4o, and Qwen-Max).
+- **Cost Comparison**: Calculates estimated cost savings relative to commercial API providers (configured by default to Claude Opus 4.6 at $15.00 input / $75.00 output per million tokens).
 - **Multiple Interfaces**:
   - **Terminal User Interface (TUI)**: Low-overhead Rich-based console interface suitable for resource-constrained systems (negligible memory and zero VRAM impact).
   - **Web Dashboard**: Interactive web interface with real-time speed sparklines, 24-hour hourly bar charts, 30-day daily usage trends, and request log filtering.

@@ -61,9 +61,9 @@ def init_db():
         defaults = {
             "llama_url": "http://127.0.0.1:8081",
             "poll_interval_ms": "1000",
-            "comparison_model": "Claude 3.5 Sonnet",
-            "cost_input_per_m": "3.00",
-            "cost_output_per_m": "15.00"
+            "comparison_model": "Claude Opus 4.6",
+            "cost_input_per_m": "15.00",
+            "cost_output_per_m": "75.00"
         }
         for k, v in defaults.items():
             cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))

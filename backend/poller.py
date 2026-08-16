@@ -168,20 +168,28 @@ class PollerManager:
             await asyncio.sleep(self.poll_interval)
 
     async def _poll_llama_server(self):
-        async with httpx.AsyncClient(timeout=2.0) as client:
+        async with httpx.AsyncClient(timeout=1.5) as client:
             # 1. Check health / props / models
             try:
-                # Try props or v1/models to get model name
-                if self.model_name in ("Unknown Model", "", None):
+                if self.model_name in ("Unknown Model", "llama.cpp model", "", None):
                     try:
-                        resp = await client.get(f"{self.server_url}/props")
-                        if resp.status_code == 200:
-                            props = resp.json()
-                            self.total_slots = props.get("total_slots", 1)
-                            # Check default generation settings or model
-                            self.model_name = props.get("model_alias", props.get("model", "llama.cpp model"))
+                        m_resp = await client.get(f"{self.server_url}/v1/models")
+                        if m_resp.status_code == 200:
+                            m_data = m_resp.json()
+                            if "data" in m_data and len(m_data["data"]) > 0:
+                                self.model_name = m_data["data"][0].get("id", "llama.cpp")
                     except Exception:
                         pass
+
+                    if self.model_name in ("Unknown Model", "llama.cpp model", "", None):
+                        try:
+                            resp = await client.get(f"{self.server_url}/props")
+                            if resp.status_code == 200:
+                                props = resp.json()
+                                self.total_slots = props.get("total_slots", self.total_slots)
+                                self.model_name = props.get("model_alias", props.get("model", "llama.cpp"))
+                        except Exception:
+                            pass
                 
                 # 2. Poll /slots (primary source for active tokens and speed)
                 slots_resp = await client.get(f"{self.server_url}/slots")
@@ -192,7 +200,6 @@ class PollerManager:
                     await self._process_slots_data(slots_data)
                     return
                 elif slots_resp.status_code == 404:
-                    # Some llama.cpp setups might only have /metrics or /health
                     await self._fallback_metrics_poll(client)
                 else:
                     self.is_connected = False
@@ -220,16 +227,26 @@ class PollerManager:
         parsed_slots = []
         for slot in slots_data:
             slot_id = slot.get("id", 0)
-            id_task = slot.get("id_task", 0)
+            id_task = slot.get("id_task")
             is_processing = slot.get("is_processing", False)
             n_ctx = slot.get("n_ctx", 4096)
-            n_decoded = slot.get("n_decoded", 0)
-            n_prompt = slot.get("n_prompt_tokens_processed", slot.get("n_prompt_tokens", 0))
             
-            # Next token remain info if available
-            next_tok = slot.get("next_token", {})
-            has_next = next_tok.get("has_next_token", False)
-            n_remain = next_tok.get("n_remain", 0)
+            # Robust next_token parsing
+            next_tok = slot.get("next_token")
+            if isinstance(next_tok, list) and len(next_tok) > 0:
+                nt = next_tok[0] if isinstance(next_tok[0], dict) else {}
+            elif isinstance(next_tok, dict):
+                nt = next_tok
+            else:
+                nt = {}
+
+            n_decoded = nt.get("n_decoded", slot.get("n_decoded", 0))
+            has_next = nt.get("has_next_token", slot.get("has_next_token", False))
+            n_remain = nt.get("n_remain", -1)
+            
+            n_prompt = slot.get("n_prompt_tokens", slot.get("n_prompt_tokens_processed", 0))
+            if n_prompt == 0:
+                n_prompt = slot.get("n_prompt_tokens_processed", 0)
             
             t_start_gen = slot.get("t_start_generation", 0.0)
             t_start_proc = slot.get("t_start_processing", 0.0)

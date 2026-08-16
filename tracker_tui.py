@@ -27,7 +27,7 @@ from backend.database import (
 )
 
 class LlamaTuiTracker:
-    def __init__(self, server_url: str = "http://127.0.0.1:8081", poll_interval: float = 0.8):
+    def __init__(self, server_url: str = "http://127.0.0.1:8081", poll_interval: float = 0.5):
         self.server_url = server_url.rstrip("/")
         self.poll_interval = poll_interval
         self.console = Console()
@@ -50,6 +50,8 @@ class LlamaTuiTracker:
         
         # Internal slot tracking for completions
         self._prev_slots = {}
+        self._seen_completed_tasks = set()
+        self._slot_gen_starts = {}
         
         # Simulation mode toggle
         self.simulation_mode = False
@@ -75,17 +77,27 @@ class LlamaTuiTracker:
             return
 
         try:
-            with httpx.Client(timeout=1.5) as client:
-                # 1. Fetch props if model name not yet detected
-                if self.model_name in ("Detecting...", "Unknown Model", ""):
+            with httpx.Client(timeout=1.2) as client:
+                # 1. Fetch model info from /v1/models or /props
+                if self.model_name in ("Detecting...", "Unknown Model", "llama.cpp", ""):
                     try:
-                        p_resp = client.get(f"{self.server_url}/props")
-                        if p_resp.status_code == 200:
-                            props = p_resp.json()
-                            self.total_slots = props.get("total_slots", 1)
-                            self.model_name = props.get("model_alias", props.get("model", "llama.cpp"))
+                        m_resp = client.get(f"{self.server_url}/v1/models")
+                        if m_resp.status_code == 200:
+                            m_data = m_resp.json()
+                            if "data" in m_data and len(m_data["data"]) > 0:
+                                self.model_name = m_data["data"][0].get("id", "llama.cpp")
                     except Exception:
                         pass
+                        
+                    if self.model_name in ("Detecting...", "Unknown Model", ""):
+                        try:
+                            p_resp = client.get(f"{self.server_url}/props")
+                            if p_resp.status_code == 200:
+                                props = p_resp.json()
+                                self.total_slots = props.get("total_slots", self.total_slots)
+                                self.model_name = props.get("model_alias", props.get("model", "llama.cpp"))
+                        except Exception:
+                            pass
                 
                 # 2. Fetch slots
                 s_resp = client.get(f"{self.server_url}/slots")
@@ -118,23 +130,43 @@ class LlamaTuiTracker:
         
         for slot in slots_data:
             slot_id = slot.get("id", 0)
-            id_task = slot.get("id_task", 0)
+            id_task = slot.get("id_task")
             is_processing = slot.get("is_processing", False)
             n_ctx = slot.get("n_ctx", 4096)
-            n_decoded = slot.get("n_decoded", 0)
-            n_prompt = slot.get("n_prompt_tokens_processed", slot.get("n_prompt_tokens", 0))
             
+            # Robust next_token parsing
+            next_tok = slot.get("next_token")
+            if isinstance(next_tok, list) and len(next_tok) > 0:
+                nt = next_tok[0] if isinstance(next_tok[0], dict) else {}
+            elif isinstance(next_tok, dict):
+                nt = next_tok
+            else:
+                nt = {}
+                
+            n_decoded = nt.get("n_decoded", slot.get("n_decoded", 0))
+            has_next = nt.get("has_next_token", slot.get("has_next_token", False))
+            n_remain = nt.get("n_remain", -1)
+            
+            # Prompt tokens
+            n_prompt = slot.get("n_prompt_tokens", slot.get("n_prompt_tokens_processed", 0))
+            if n_prompt == 0:
+                n_prompt = slot.get("n_prompt_tokens_processed", 0)
+            
+            # Timestamps
             t_start_gen = slot.get("t_start_generation", 0.0)
             t_start_proc = slot.get("t_start_processing", 0.0)
             
+            # Determine state
             state = "IDLE"
             slot_tps = 0.0
             slot_prompt_tps = 0.0
             
-            if is_processing or slot.get("next_token", {}).get("has_next_token", False):
-                if n_decoded > 0 and t_start_gen > 0:
+            if is_processing or has_next:
+                if n_decoded > 0:
                     state = "GENERATING"
-                    elapsed = max(0.001, now - t_start_gen)
+                    if slot_id not in self._slot_gen_starts:
+                        self._slot_gen_starts[slot_id] = t_start_gen if t_start_gen > 0 else now
+                    elapsed = max(0.001, now - self._slot_gen_starts[slot_id])
                     slot_tps = n_decoded / elapsed
                     total_live_tps += slot_tps
                 elif n_prompt > 0:
@@ -143,6 +175,10 @@ class LlamaTuiTracker:
                         elapsed_p = max(0.001, (t_start_gen or now) - t_start_proc)
                         slot_prompt_tps = n_prompt / elapsed_p
                         total_prompt_tps += slot_prompt_tps
+            else:
+                # Slot is not actively processing
+                if slot_id in self._slot_gen_starts:
+                    del self._slot_gen_starts[slot_id]
             
             ctx_pct = min(100.0, ((n_prompt + n_decoded) / max(1, n_ctx)) * 100)
             
@@ -151,36 +187,47 @@ class LlamaTuiTracker:
                 "id_task": id_task,
                 "state": state,
                 "is_processing": is_processing,
+                "has_next": has_next,
                 "n_ctx": n_ctx,
                 "n_prompt": n_prompt,
                 "n_decoded": n_decoded,
+                "n_remain": n_remain,
                 "context_usage_percent": ctx_pct,
                 "current_speed_tps": slot_tps,
                 "prompt_speed_tps": slot_prompt_tps,
-                "elapsed_gen": (now - t_start_gen) if (t_start_gen and state == "GENERATING") else 1.0
+                "elapsed_gen": (now - self._slot_gen_starts.get(slot_id, now)) if state == "GENERATING" else 1.0
             }
             parsed.append(slot_info)
             
-            # Detect finished task
+            # Task completion detection
             prev = self._prev_slots.get(slot_id)
-            if prev and (prev.get("is_processing") or prev.get("n_decoded", 0) > 0):
-                if not is_processing or (id_task != prev.get("id_task")):
-                    comp_toks = prev.get("n_decoded", 0)
-                    prompt_toks = prev.get("n_prompt", 0)
-                    if comp_toks > 0 or prompt_toks > 0:
-                        dur = max(0.1, prev.get("elapsed_gen", 1.0))
-                        speed = prev.get("current_speed_tps", 0.0)
-                        record_generation_event(
-                            prompt_tokens=prompt_toks,
-                            completion_tokens=comp_toks,
-                            duration_sec=round(dur, 2),
-                            slot_id=slot_id,
-                            task_id=prev.get("id_task", 0),
-                            completion_speed_tps=round(speed, 2),
-                            model_name=self.model_name
-                        )
-                        self.session_prompt += prompt_toks
-                        self.session_completion += comp_toks
+            if prev:
+                prev_task = prev.get("id_task")
+                prev_proc = prev.get("is_processing") or prev.get("has_next")
+                prev_decoded = prev.get("n_decoded", 0)
+                prev_prompt = prev.get("n_prompt", 0)
+                
+                # Check if task finished or transitioned
+                if prev_proc and (not is_processing and not has_next):
+                    if prev_task and prev_task not in self._seen_completed_tasks:
+                        self._seen_completed_tasks.add(prev_task)
+                        comp_toks = max(n_decoded, prev_decoded)
+                        prompt_toks = max(n_prompt, prev_prompt)
+                        if comp_toks > 0 or prompt_toks > 0:
+                            dur = max(0.1, prev.get("elapsed_gen", 1.0))
+                            speed = prev.get("current_speed_tps", 0.0)
+                            record_generation_event(
+                                prompt_tokens=prompt_toks,
+                                completion_tokens=comp_toks,
+                                duration_sec=round(dur, 2),
+                                slot_id=slot_id,
+                                task_id=prev_task if isinstance(prev_task, int) else 0,
+                                completion_speed_tps=round(speed, 2),
+                                model_name=self.model_name
+                            )
+                            self.session_prompt += prompt_toks
+                            self.session_completion += comp_toks
+                            self.status_msg = f"Task #{prev_task} finished ({prompt_toks} in, {comp_toks} out @ {speed:.1f} tps)"
             
             self._prev_slots[slot_id] = slot_info
             
@@ -255,7 +302,7 @@ class LlamaTuiTracker:
         while self.running:
             if msvcrt.kbhit():
                 ch = msvcrt.getch()
-                if ch in (b'q', b'Q', b'\x03'): # 'q' or Ctrl+C
+                if ch in (b'q', b'Q', b'\x03'):
                     self.running = False
                     break
                 elif ch in (b's', b'S'):
@@ -381,7 +428,7 @@ class LlamaTuiTracker:
                 slots_table.add_row(
                     f"Slot #{s.get('slot_id', 0)}",
                     state_text,
-                    f"#{s.get('id_task', 0)}" if s.get('id_task') else "-",
+                    f"#{s.get('id_task')}" if s.get('id_task') is not None else "-",
                     f"[cyan]{s.get('n_prompt', 0):,}[/cyan]",
                     f"[green]{s.get('n_decoded', 0):,}[/green]",
                     f"{s.get('current_speed_tps', 0.0):.1f}",
